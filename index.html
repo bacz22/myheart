@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Auto Rotating Heart Gallery</title>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000000; font-family: 'Segoe UI', sans-serif; }
+        #canvas-container { width: 100%; height: 100vh; display: block; }
+        
+        #ui-layer {
+            position: absolute; bottom: 30px; width: 100%;
+            text-align: center; pointer-events: none; z-index: 100;
+        }
+        
+        .badge {
+            display: inline-block; background: rgba(0,0,0,0.7);
+            border: 2px solid #FF4081; color: #FF4081;
+            padding: 10px 25px; border-radius: 50px;
+            font-size: 18px; font-weight: bold; margin-bottom: 10px;
+            text-transform: uppercase; letter-spacing: 1px;
+            box-shadow: 0 0 20px rgba(255, 64, 129, 0.5);
+            text-shadow: 0 0 10px #FF4081;
+        }
+
+        .guide { color: #ccc; font-size: 13px; margin-bottom: 20px; text-shadow: 0 2px 4px black;}
+
+        button {
+            pointer-events: auto; cursor: pointer;
+            background: linear-gradient(to bottom, #D81B60, #880E4F);
+            color: #FFF; border: 2px solid #FF4081;
+            padding: 15px 50px; border-radius: 30px; 
+            font-weight: 800; font-size: 16px;
+            box-shadow: 0 0 30px rgba(255, 0, 100, 0.6);
+            animation: pulse 1.5s infinite;
+        }
+        @keyframes pulse { 0% { transform: scale(1); } 50% { transform: scale(1.05); } 100% { transform: scale(1); } }
+
+        #camera-preview {
+            position: absolute; top: 15px; right: 15px;
+            width: 120px; height: 90px;
+            border: 2px solid rgba(255,0,100,0.5); 
+            transform: scaleX(-1); opacity: 0.6; border-radius: 8px;
+        }
+    </style>
+</head>
+<body>
+    <div id="ui-layer">
+        <div id="status" class="badge">❤️ Yêu Thương ❤️</div>
+        <div class="guide">
+            🖐 <b>Xòe:</b> Bung Hạt & Ảnh (Tự Xoay) &nbsp;|&nbsp; 👌 <b>Pinch:</b> Xem ảnh &nbsp;|&nbsp; ✊ <b>Nắm:</b> Thu Trái Tim
+        </div>
+        <button id="btnStart" onclick="startSystem()">BẮT ĐẦU</button>
+    </div>
+
+    <div id="canvas-container"></div>
+    <video class="input_video" style="display:none"></video>
+    <canvas id="camera-preview"></canvas>
+
+    <script>
+        // ==========================================
+        // CẤU HÌNH ẢNH
+        // ==========================================
+        const loader = new THREE.TextureLoader();
+        // Thay đường dẫn ảnh của bạn vào đây
+        const photoFiles = [
+            './image/anh1.jpg',
+            './image/anh2.jpg',
+            './image/anh3.jpg',
+            './image/anh4.jpg',
+            './image/anh5.jpg'
+        ];
+        const photoTextures = [];
+        photoFiles.forEach((f, i) => photoTextures[i] = loader.load(f));
+
+        // ==========================================
+        // TẠO TEXTURE
+        // ==========================================
+        function createCustomTexture(type) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 128; canvas.height = 128;
+            const ctx = canvas.getContext('2d');
+            const cx = 64, cy = 64;
+
+            if (type === 'pink_glow') {
+                const grd = ctx.createRadialGradient(cx, cy, 0, cx, cy, 40);
+                grd.addColorStop(0, '#FFFFFF'); 
+                grd.addColorStop(0.2, '#FFC0CB'); 
+                grd.addColorStop(0.6, '#FF1493'); 
+                grd.addColorStop(1, 'rgba(0,0,0,0)');
+                ctx.fillStyle = grd; ctx.fillRect(0,0,128,128);
+
+            } else if (type === 'red_light') {
+                const grd = ctx.createRadialGradient(cx, cy, 0, cx, cy, 50);
+                grd.addColorStop(0, '#FFAAAA'); 
+                grd.addColorStop(0.3, '#FF0000'); 
+                grd.addColorStop(1, 'rgba(0,0,0,0)');
+                ctx.fillStyle = grd; ctx.fillRect(0,0,128,128);
+            }
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        const textures = {
+            pink: createCustomTexture('pink_glow'),
+            red: createCustomTexture('red_light')
+        };
+
+        // ==========================================
+        // CẤU HÌNH HỆ THỐNG
+        // ==========================================
+        const CONFIG = {
+            pinkCount: 2500,    
+            redCount: 800,      
+            explodeRadius: 70,  
+            photoOrbitRadius: 35, // Tăng bán kính xoay một chút để ảnh thoáng hơn
+            heartScale: 1.8,    
+            heartDepth: 15      
+        };
+
+        let scene, camera, renderer;
+        let groupPink, groupRed; 
+        let photoMeshes = [];    
+        
+        let state = 'HEART'; 
+        let selectedIndex = 0;
+        let handX = 0.5;
+
+        // ==========================================
+        // KHỞI TẠO 3D
+        // ==========================================
+        function init3D() {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.002);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+            camera.position.z = 100;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.appendChild(renderer.domElement);
+
+            groupPink = createParticleSystem('pink', CONFIG.pinkCount, 2.5);
+            groupRed = createParticleSystem('red', CONFIG.redCount, 3.0); 
+
+            createPhotos();
+            animate();
+        }
+
+        function createParticleSystem(type, count, size) {
+            const pPositions = [];
+            const pExplodeTargets = [];
+            const pHeartTargets = [];
+            
+            for(let i=0; i<count; i++) {
+                // Heart shape
+                const t = Math.random() * Math.PI * 2;
+                let hx = 16 * Math.pow(Math.sin(t), 3);
+                let hy = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+
+                const spread = 2.5;
+                const tx = (hx * CONFIG.heartScale) + (Math.random() - 0.5) * spread;
+                const ty = (hy * CONFIG.heartScale) + (Math.random() - 0.5) * spread + 5;
+                const tz = (Math.random() - 0.5) * CONFIG.heartDepth;
+
+                pHeartTargets.push(tx, ty, tz);
+
+                // Explode targets
+                const u = Math.random();
+                const v = Math.random();
+                const phi = Math.acos(2 * v - 1);
+                const lam = 2 * Math.PI * u;
+                
+                const rad = CONFIG.explodeRadius * Math.cbrt(Math.random());
+                const ex = rad * Math.sin(phi) * Math.cos(lam);
+                const ey = rad * Math.sin(phi) * Math.sin(lam);
+                const ez = rad * Math.cos(phi);
+                pExplodeTargets.push(ex, ey, ez);
+
+                pPositions.push(tx, ty, tz);
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.Float32BufferAttribute(pPositions, 3));
+            geo.userData = { heart: pHeartTargets, explode: pExplodeTargets };
+
+            const mat = new THREE.PointsMaterial({
+                size: size,
+                map: textures[type],
+                transparent: true, opacity: 0.9,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                sizeAttenuation: true,
+                color: type === 'pink' ? 0xFF69B4 : 0xFF0000
+            });
+
+            const points = new THREE.Points(geo, mat);
+            scene.add(points);
+            return points;
+        }
+
+        function createPhotos() {
+            const geo = new THREE.PlaneGeometry(8, 8);
+            const borderGeo = new THREE.PlaneGeometry(8.8, 8.8); 
+            const borderMat = new THREE.MeshBasicMaterial({ color: 0xFF1493 }); 
+
+            for(let i=0; i<5; i++) {
+                const mat = new THREE.MeshBasicMaterial({ 
+                    map: photoTextures[i], side: THREE.DoubleSide 
+                });
+                const mesh = new THREE.Mesh(geo, mat);
+                const border = new THREE.Mesh(borderGeo, borderMat);
+                border.position.z = -0.05; 
+                mesh.add(border);
+                
+                mesh.visible = false;
+                mesh.scale.set(0,0,0);
+                scene.add(mesh);
+                photoMeshes.push(mesh);
+            }
+        }
+
+        function updateParticleGroup(group, targetState, speed, handRotY, time, isBlinking) {
+            const positions = group.geometry.attributes.position.array;
+            const targetKey = (targetState === 'HEART') ? 'heart' : 'explode';
+            const targets = group.geometry.userData[(targetState === 'PHOTO') ? 'explode' : targetKey];
+
+            for(let i=0; i<positions.length; i++) {
+                positions[i] += (targets[i] - positions[i]) * speed;
+            }
+            group.geometry.attributes.position.needsUpdate = true;
+            
+            if (targetState === 'HEART') {
+                group.rotation.y += 0.002; 
+                if(isBlinking) {
+                    const scale = 1 + Math.sin(time * 4) * 0.15;
+                    group.scale.set(scale, scale, scale);
+                } else {
+                    group.scale.set(1,1,1);
+                }
+            } else {
+                // --- PHẦN SỬA ĐỔI ---
+                // Khi không phải trái tim (tức là đang nổ hoặc xem ảnh)
+                group.scale.set(1,1,1);
+                // Xoay tự động (trừ đi một lượng nhỏ mỗi khung hình)
+                group.rotation.y -= 0.004; 
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const time = Date.now() * 0.001;
+            const speed = 0.05;
+            const handRotY = (handX - 0.5) * 2.0;
+
+            updateParticleGroup(groupPink, state, speed, handRotY, time, false);
+            updateParticleGroup(groupRed, state, speed, handRotY, time, true);
+
+            photoMeshes.forEach((mesh, i) => {
+                if(!mesh.material.map && photoTextures[i]) {
+                    mesh.material.map = photoTextures[i]; mesh.material.needsUpdate = true;
+                }
+            });
+
+            if (state === 'HEART') {
+                photoMeshes.forEach(m => { m.scale.lerp(new THREE.Vector3(0,0,0), 0.1); m.visible = false; });
+
+            } else if (state === 'EXPLODE') {
+                // Lấy góc xoay hiện tại của nhóm hạt để làm góc cơ sở cho ảnh
+                const baseAngle = groupPink.rotation.y; 
+                const angleStep = (Math.PI * 2) / 5;
+                let bestIdx = 0; let maxZ = -999;
+
+                photoMeshes.forEach((mesh, i) => {
+                    mesh.visible = true;
+                    // Ảnh xoay theo baseAngle (vừa được cập nhật tự động trong updateParticleGroup)
+                    const angle = baseAngle + i * angleStep;
+                    const x = Math.sin(angle) * CONFIG.photoOrbitRadius;
+                    const z = Math.cos(angle) * CONFIG.photoOrbitRadius;
+                    const y = Math.sin(time * 1.5 + i) * 2; 
+
+                    mesh.position.lerp(new THREE.Vector3(x, y, z), 0.08);
+                    mesh.lookAt(camera.position);
+
+                    if (z > maxZ) { maxZ = z; bestIdx = i; }
+                    
+                    if (z > 5) { 
+                        const distScale = 1.0 + (z / CONFIG.photoOrbitRadius) * 0.7; 
+                        mesh.scale.lerp(new THREE.Vector3(distScale, distScale, distScale), 0.1);
+                    } else {
+                        mesh.scale.lerp(new THREE.Vector3(0.6, 0.6, 0.6), 0.1);
+                    }
+                });
+                selectedIndex = bestIdx;
+
+            } else if (state === 'PHOTO') {
+                photoMeshes.forEach((mesh, i) => {
+                    if (i === selectedIndex) {
+                        mesh.position.lerp(new THREE.Vector3(0, 0, 55), 0.1);
+                        mesh.scale.lerp(new THREE.Vector3(4.5, 4.5, 4.5), 0.1);
+                        mesh.lookAt(camera.position);
+                        mesh.rotation.z = Math.sin(time)*0.05; 
+                    } else {
+                        mesh.scale.lerp(new THREE.Vector3(0,0,0), 0.1);
+                    }
+                });
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // ==========================================
+        // SYSTEM START
+        // ==========================================
+        function startSystem() {
+            document.getElementById('btnStart').style.display = 'none';
+            init3D();
+
+            const video = document.getElementsByClassName('input_video')[0];
+            const canvas = document.getElementById('camera-preview');
+            const ctx = canvas.getContext('2d');
+            const statusDiv = document.getElementById('status');
+            
+            let frameCnt = 0;
+            const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({ maxNumHands: 1, modelComplexity: 0, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+
+            hands.onResults(results => {
+                ctx.clearRect(0,0,100,75); ctx.drawImage(results.image, 0, 0, 100, 75);
+
+                if(results.multiHandLandmarks.length > 0) {
+                    const lm = results.multiHandLandmarks[0];
+                    handX = lm[9].x; 
+
+                    const tips = [8,12,16,20];
+                    const wrist = lm[0];
+                    let openDist = 0;
+                    tips.forEach(i => openDist += Math.hypot(lm[i].x-wrist.x, lm[i].y-wrist.y));
+                    const avgDist = openDist / 4;
+                    const pinchDist = Math.hypot(lm[4].x-lm[8].x, lm[4].y-lm[8].y);
+
+                    if (avgDist < 0.25) { 
+                        state = 'HEART'; 
+                        statusDiv.innerText = "✊ Thu Trái Tim"; statusDiv.style.color = "#FF4081";
+                    } else if (pinchDist < 0.05) {
+                        state = 'PHOTO';
+                        statusDiv.innerText = "👌 Xem Ảnh"; statusDiv.style.color = "#FFD700";
+                    } else {
+                        state = 'EXPLODE'; 
+                        statusDiv.innerText = "🖐 Bung Hạt & Ảnh"; statusDiv.style.color = "#FFA500";
+                    }
+                } else {
+                    state = 'HEART'; 
+                    statusDiv.innerText = "❤️ Yêu Thương ❤️"; statusDiv.style.color = "#FF4081";
+                }
+            });
+
+            const cameraUtils = new Camera(video, {
+                onFrame: async () => {
+                    frameCnt++; if(frameCnt%3 !== 0) return; 
+                    await hands.send({image: video});
+                }, width: 320, height: 240
+            });
+            cameraUtils.start();
+        }
+
+        window.addEventListener('resize', () => {
+            if(camera) { camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); }
+        });
+    </script>
+</body>
+</html>
